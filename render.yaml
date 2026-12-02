@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: project-99-tradingal
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TZ
+        value: Asia/Ho_Chi_Minh
+      - key: ENTRADE_ENV
+        value: DEMO
+      - key: ENTRADE_USERNAME
+        sync: false
+      - key: ENTRADE_PASSWORD
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID_TRADING_DEMO
+        value: "-5509642518"
+      - key: TELEGRAM_CHAT_ID_PS
+        value: "-1004377440384"
+      - key: SSI_CLIENT_ID
+        sync: false
+      - key: SSI_API_KEY
+        sync: false
+      - key: SSI_API_SECRET
+        sync: false
+      - key: SSI_OTP
+        sync: false

@@ -278,8 +278,8 @@ export class EntradePaperBroker implements BrokerAdapter {
     const positions = this.aggregateDealsToPositions(deals, mappedOrders, now);
 
     const totalEquity = Number(balance.nav ?? balance.totalCash ?? 0);
-    const availableCash = Number(balance.availableCash ?? balance.totalCash ?? 0);
-    const reservedMargin = Number(balance.totalSecure ?? 0);
+    const availableCash = Number(balance.purchasingPower ?? balance.availableCash ?? balance.totalCash ?? 0);
+    const reservedMargin = Math.max(0, Number(balance.totalSecure ?? 0));
 
     return {
       broker: 'ENTRADE_PAPER',

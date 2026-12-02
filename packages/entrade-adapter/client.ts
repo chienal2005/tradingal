@@ -296,15 +296,21 @@ export class EntradePaperClient {
       );
       if (acct && typeof acct === 'object' && ('totalCash' in acct || 'id' in acct)) {
         const totalCash = Number(acct.totalCash ?? 0);
-        const orderSecure = Number(acct.orderSecure ?? 0);
-        const dealSecure = Number(acct.derivativeDealSecure ?? 0);
+        const orderSecure = Math.max(0, Number(acct.orderSecure ?? 0)) + Math.max(0, Number(acct.derivativeOrderSecure ?? 0));
+        const dealSecure = Math.max(0, Number(acct.dealSecure ?? 0));
+        const purchasingPower =
+          acct.purchasingPower !== undefined
+            ? Number(acct.purchasingPower)
+            : acct.availableCash !== undefined
+              ? Number(acct.availableCash)
+              : Math.max(0, totalCash - orderSecure);
         return {
           ...acct,
           totalCash,
           orderSecure,
-          derivativeDealSecure: dealSecure,
-          totalSecure: Number(acct.totalSecure ?? (orderSecure + dealSecure)),
-          availableCash: acct.availableCash !== undefined ? Number(acct.availableCash) : Math.max(0, totalCash - orderSecure),
+          derivativeDealSecure: Number(acct.derivativeDealSecure ?? 0),
+          totalSecure: orderSecure + dealSecure,
+          availableCash: purchasingPower,
         };
       }
     } catch (err) {
