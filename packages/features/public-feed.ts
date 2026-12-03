@@ -5,30 +5,19 @@ import {
   priceToTicks,
   resolveLiveContracts,
   SystemClock,
-  type BookLevel,
+  type AggressorSide,
   type Clock,
   type EventEnvelope,
   type MarketSource,
 } from '../domain/index.js';
+import { fetchSsiAndVpsSnapshot, type PsExchangeSnapshot } from './ps-flow-tracker.js';
 
 export interface PublicFeedOptions {
   readonly symbol?: string;
   readonly pollIntervalMs?: number;
   readonly clock?: Clock;
   readonly onPollError?: (err: string) => void;
-}
-
-interface VpsStockRow {
-  readonly sym?: string;
-  readonly lastPrice?: number;
-  readonly lastVolume?: number;
-  readonly lot?: number;
-  readonly fB1?: string;
-  readonly fB2?: string;
-  readonly fB3?: string;
-  readonly fS1?: string;
-  readonly fS2?: string;
-  readonly fS3?: string;
+  readonly onExchangeSnapshot?: (snap: PsExchangeSnapshot) => void;
 }
 
 interface EntradeOhlcResponse {
@@ -40,29 +29,23 @@ interface EntradeOhlcResponse {
   readonly v?: number[];
 }
 
-function parseQuoteLevels(levels: Array<[number | undefined, number | undefined]>): BookLevel[] {
-  const out: BookLevel[] = [];
-  for (const [p, q] of levels) {
-    if (p !== undefined && q !== undefined && Number.isFinite(p) && p > 0 && Number.isFinite(q) && q >= 0) {
-      out.push({ priceTicks: priceToTicks(p), qty: Math.round(q) });
-    }
-  }
-  return out;
-}
-
 /**
- * Pure-code public VN30F + VN30 market feed fallback (used when SSI FastConnect keys are not configured).
- * Polls VPS/Entrade public endpoints during active sessions and emits standard EventEnvelopes.
+ * Pure-code public VN30F + VN30 market feed (SSI iBoard + VPS PS Snapshot + Entrade/VPS OHLC).
+ * Polls during active HNX market hours and emits standard EventEnvelopes with real 10-level book,
+ * active Buy/Sell trade deltas, and VN30 index ticks.
  */
 export class PublicVn30fMarketSource implements MarketSource {
-  readonly name = 'PUBLIC_VN30F_FEED';
+  readonly name = 'PUBLIC_SSI_VPS_FEED';
   private readonly pollIntervalMs: number;
   private readonly clock: Clock;
   private readonly onPollError?: (err: string) => void;
+  private readonly onExchangeSnapshot?: (snap: PsExchangeSnapshot) => void;
   private explicitSymbol?: string;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private lastCumVol: number | null = null;
+  private lastMatchedLong: number | null = null;
+  private lastMatchedShort: number | null = null;
   private lastPriceTicks: number | null = null;
   private seq = 0;
 
@@ -71,6 +54,7 @@ export class PublicVn30fMarketSource implements MarketSource {
     this.pollIntervalMs = options.pollIntervalMs ?? 3_000;
     this.clock = options.clock ?? new SystemClock();
     this.onPollError = options.onPollError;
+    this.onExchangeSnapshot = options.onExchangeSnapshot;
   }
 
   async resolveSymbol(): Promise<string> {
@@ -169,29 +153,12 @@ export class PublicVn30fMarketSource implements MarketSource {
 
   private async fetchSnapshot(symbol: string, onEvent: (ev: EventEnvelope) => void): Promise<void> {
     const now = this.clock.nowMs();
-    const res = await fetch(
-      `https://bgapidatafeed.vps.com.vn/getliststockdata/${encodeURIComponent(symbol)}`,
-      { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } },
-    );
-    if (!res.ok) return;
+    const snap = await fetchSsiAndVpsSnapshot(symbol, now);
+    if (!snap) return;
 
-    const rows = (await res.json()) as VpsStockRow[];
-    const row = Array.isArray(rows) ? rows[0] : undefined;
-    if (!row) return;
+    this.onExchangeSnapshot?.(snap);
 
-    const rec = row as unknown as Record<string, unknown>;
-    const bidLevels = parseQuoteLevels([
-      [Number(rec.g1), Number(rec.g2)],
-      [Number(rec.g3), Number(rec.g4)],
-      [Number(rec.g5), Number(rec.g6)],
-    ]);
-    const askLevels = parseQuoteLevels([
-      [Number(rec.g7), Number(rec.g8)],
-      [Number(rec.g9), Number(rec.g10)],
-      [Number(rec.g11), Number(rec.g12)],
-    ]);
-
-    if (bidLevels.length > 0 || askLevels.length > 0) {
+    if (snap.bidLevels.length > 0 || snap.askLevels.length > 0) {
       this.seq += 1;
       onEvent({
         schemaVersion: '1.0',
@@ -206,51 +173,82 @@ export class PublicVn30fMarketSource implements MarketSource {
         quality: ['VALID'],
         payload: {
           kind: 'QUOTE',
-          bidLevels,
-          askLevels,
+          bidLevels: snap.bidLevels,
+          askLevels: snap.askLevels,
           isSnapshot: true,
         },
       });
     }
 
-    const lastPrice = Number(row.lastPrice);
-    const cumVol = Number(row.lot ?? 0);
-    if (Number.isFinite(lastPrice) && lastPrice > 0) {
-      const priceTicks = priceToTicks(lastPrice);
-      const volDelta =
-        this.lastCumVol !== null && cumVol > this.lastCumVol
-          ? Math.round(cumVol - this.lastCumVol)
-          : this.lastCumVol === null
-            ? Math.max(1, Math.round(Number(row.lastVolume ?? 1)))
-            : 0;
-
-      if (volDelta > 0 || this.lastPriceTicks !== priceTicks) {
-        this.seq += 1;
-        onEvent({
-          schemaVersion: '1.0',
-          eventId: `pub-t-${symbol}-${now}-${randomUUID().slice(0, 6)}`,
-          correlationId: `pub-${symbol}`,
-          source: 'ENTRADE',
-          symbol,
-          exchangeTs: now,
-          receivedTs: now,
-          processTs: now,
-          sequence: this.seq,
-          quality: ['VALID'],
-          payload: {
-            kind: 'TRADE',
-            priceTicks,
-            qty: Math.max(1, volDelta),
-            aggressor: 'UNKNOWN',
-            aggressorInferred: false,
-            totalVolume: Number.isFinite(cumVol) && cumVol > 0 ? Math.round(cumVol) : undefined,
-          },
-        });
-      }
-      if (Number.isFinite(cumVol) && cumVol > 0) {
-        this.lastCumVol = cumVol;
-      }
-      this.lastPriceTicks = priceTicks;
+    if (snap.vn30Value !== null && snap.vn30Value > 0) {
+      this.seq += 1;
+      onEvent({
+        schemaVersion: '1.0',
+        eventId: `pub-idx-VN30-${now}-${randomUUID().slice(0, 6)}`,
+        correlationId: `pub-${symbol}`,
+        source: 'ENTRADE',
+        symbol: 'VN30',
+        exchangeTs: now,
+        receivedTs: now,
+        processTs: now,
+        sequence: this.seq,
+        quality: ['VALID'],
+        payload: {
+          kind: 'INDEX',
+          value: snap.vn30Value,
+        },
+      });
     }
+
+    const priceTicks = priceToTicks(snap.lastPrice);
+    const cumVol = snap.matchedTotal ?? 0;
+    const dLong =
+      this.lastMatchedLong !== null && snap.matchedLong !== null && snap.matchedLong >= this.lastMatchedLong
+        ? snap.matchedLong - this.lastMatchedLong
+        : 0;
+    const dShort =
+      this.lastMatchedShort !== null && snap.matchedShort !== null && snap.matchedShort >= this.lastMatchedShort
+        ? snap.matchedShort - this.lastMatchedShort
+        : 0;
+
+    let aggressor: AggressorSide = 'UNKNOWN';
+    if (dLong > dShort) aggressor = 'BUY';
+    else if (dShort > dLong) aggressor = 'SELL';
+
+    const volDelta =
+      this.lastCumVol !== null && cumVol > this.lastCumVol
+        ? Math.round(cumVol - this.lastCumVol)
+        : this.lastCumVol === null
+          ? 1
+          : 0;
+
+    if (volDelta > 0 || this.lastPriceTicks !== priceTicks) {
+      this.seq += 1;
+      onEvent({
+        schemaVersion: '1.0',
+        eventId: `pub-t-${symbol}-${now}-${randomUUID().slice(0, 6)}`,
+        correlationId: `pub-${symbol}`,
+        source: 'ENTRADE',
+        symbol,
+        exchangeTs: now,
+        receivedTs: now,
+        processTs: now,
+        sequence: this.seq,
+        quality: ['VALID'],
+        payload: {
+          kind: 'TRADE',
+          priceTicks,
+          qty: Math.max(1, volDelta),
+          aggressor,
+          aggressorInferred: false,
+          totalVolume: cumVol > 0 ? cumVol : undefined,
+        },
+      });
+    }
+
+    if (cumVol > 0) this.lastCumVol = cumVol;
+    if (snap.matchedLong !== null) this.lastMatchedLong = snap.matchedLong;
+    if (snap.matchedShort !== null) this.lastMatchedShort = snap.matchedShort;
+    this.lastPriceTicks = priceTicks;
   }
 }

@@ -28,6 +28,12 @@ import {
   SsiMarketSource,
 } from '../packages/ssi-adapter/index.js';
 import { RawEventJournal } from '../packages/storage/index.js';
+import {
+  fetchSsiAndVpsSnapshot,
+  formatPsFlowTelegramReport,
+  PsFlowDeltaTracker,
+} from '../packages/features/index.js';
+import { TelegramNotifier } from '../packages/observability/index.js';
 import { buildFibonacciRetracementZones, mergeConfluenceZones, updateZoneState } from '../packages/zones/index.js';
 
 async function cmdReplay(): Promise<void> {
@@ -276,6 +282,26 @@ async function cmdEntradeSmoke(args: string[]): Promise<void> {
   }
 }
 
+async function cmdPsSnapshot(args: string[]): Promise<void> {
+  const resolved = await resolveLiveContracts({ utcMs: Date.now() });
+  const snap = await fetchSsiAndVpsSnapshot(resolved.f1.symbol);
+  if (!snap) {
+    console.error('Could not fetch SSI/VPS snapshot');
+    process.exitCode = 1;
+    return;
+  }
+  const tracker = new PsFlowDeltaTracker();
+  const analysis = tracker.update(snap);
+  const formatted = formatPsFlowTelegramReport(analysis, 'PS SNAPSHOT LIVE');
+  console.log(JSON.stringify(snap, null, 2));
+  console.log('\n--- TELEGRAM FORMAT PREVIEW ---\n' + formatted.replace(/<[^>]+>/g, ''));
+  if (args.includes('--send-telegram')) {
+    const tg = new TelegramNotifier();
+    const res = await tg.sendPs(formatted);
+    console.log('\nTelegram sendPs:', res);
+  }
+}
+
 async function main(): Promise<void> {
   const [cmd = 'replay', ...rest] = process.argv.slice(2);
   switch (cmd) {
@@ -294,9 +320,12 @@ async function main(): Promise<void> {
     case 'entrade:smoke':
       await cmdEntradeSmoke(rest);
       break;
+    case 'ps:snapshot':
+      await cmdPsSnapshot(rest);
+      break;
     default:
       console.error(`Unknown command: ${cmd}`);
-      console.error('Available commands: replay | ssi:probe | ssi:capture [--seconds 30] | entrade:status | entrade:smoke [--place-cancel-test --price 1200]');
+      console.error('Available commands: replay | ssi:probe | ssi:capture [--seconds 30] | entrade:status | entrade:smoke | ps:snapshot [--send-telegram]');
       process.exitCode = 1;
   }
 }

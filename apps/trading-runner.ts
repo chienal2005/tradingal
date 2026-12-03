@@ -2,6 +2,8 @@ import {
   computeGrossPnlVnd,
   computeSideCostVnd,
   DEFAULT_RESEARCH_FEE_SCHEDULE,
+  getSessionPhase,
+  isContinuousSession,
   resolveLiveContracts,
   sealApprovedOrder,
   SystemClock,
@@ -17,7 +19,15 @@ import {
   hasEntradeCredentials,
   loadEntradeConfigFromEnv,
 } from '../packages/entrade-adapter/index.js';
-import { MarketStateStore, PublicVn30fMarketSource } from '../packages/features/index.js';
+import {
+  fetchSsiAndVpsSnapshot,
+  formatPsFlowTelegramReport,
+  MarketStateStore,
+  PsFlowDeltaTracker,
+  PublicVn30fMarketSource,
+  type PsExchangeSnapshot,
+  type PsFlowDeltaAnalysis,
+} from '../packages/features/index.js';
 import { TelegramNotifier } from '../packages/observability/index.js';
 import { CircuitBreaker } from '../packages/oms/index.js';
 import {
@@ -81,6 +91,7 @@ export interface AutonomousPsRunnerOptions {
   readonly marketSource?: MarketSource;
   readonly clock?: Clock;
   readonly symbol?: string;
+  readonly psReportIntervalMs?: number;
 }
 
 export class AutonomousPsRunner {
@@ -93,6 +104,8 @@ export class AutonomousPsRunner {
     maxConsecutiveLosses: 2,
     lossStreakCooldownMs: 30 * 60_000,
   });
+  private readonly psFlowTracker = new PsFlowDeltaTracker();
+  private readonly psReportIntervalMs: number;
 
   private broker: EntradePaperBroker | null = null;
   private marketSource: MarketSource | null = null;
@@ -106,12 +119,16 @@ export class AutonomousPsRunner {
   private activePos: ActiveDemoPosition | null = null;
   private lastEventAtMs: number | null = null;
   private lastPriceTicks: number | null = null;
+  private lastExchangeSnapshot: PsExchangeSnapshot | null = null;
+  private lastPsAnalysis: PsFlowDeltaAnalysis | null = null;
+  private psReportTimer: NodeJS.Timeout | null = null;
   private startedAt = new Date().toISOString();
   private busy = false;
 
   constructor(options: AutonomousPsRunnerOptions = {}) {
     this.clock = options.clock ?? new SystemClock();
     this.telegram = options.telegram ?? new TelegramNotifier();
+    this.psReportIntervalMs = options.psReportIntervalMs ?? 5 * 60_000;
     if (options.broker) this.broker = options.broker;
     if (options.marketSource) this.marketSource = options.marketSource;
     if (options.symbol) this.symbol = options.symbol;
@@ -230,6 +247,9 @@ export class AutonomousPsRunner {
         this.marketSource = new PublicVn30fMarketSource({
           symbol: this.symbol,
           clock: this.clock,
+          onExchangeSnapshot: (snap) => {
+            this.lastExchangeSnapshot = snap;
+          },
         });
       }
     }
@@ -238,12 +258,38 @@ export class AutonomousPsRunner {
     await this.marketSource.start((ev) => {
       void this.processEvent(ev);
     });
+
+    // 3. Periodic PS Group Noti (SSI matched Long/Short + VPS resting Bid/Ask + interval delta)
+    if (this.psReportIntervalMs > 0) {
+      this.psReportTimer = setInterval(() => {
+        void this.publishPsFlowUpdateIfInSession();
+      }, this.psReportIntervalMs);
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.psReportTimer) {
+      clearInterval(this.psReportTimer);
+      this.psReportTimer = null;
+    }
     if (this.marketSource) {
       await this.marketSource.stop();
     }
+  }
+
+  async publishPsFlowUpdateIfInSession(force: boolean = false): Promise<PsFlowDeltaAnalysis | null> {
+    const now = this.clock.nowMs();
+    const phase = getSessionPhase(now);
+    if (!force && !isContinuousSession(phase) && phase !== 'ATO' && phase !== 'ATC') {
+      return null;
+    }
+    const snap = this.lastExchangeSnapshot ?? (await fetchSsiAndVpsSnapshot(this.symbol, now));
+    if (!snap) return null;
+    const analysis = this.psFlowTracker.update(snap);
+    this.lastPsAnalysis = analysis;
+    const msg = formatPsFlowTelegramReport(analysis, 'DÒNG TIỀN PS • SSI + VPS');
+    await this.telegram.sendPs(msg);
+    return analysis;
   }
 
   async processEvent(ev: EventEnvelope): Promise<void> {
@@ -434,23 +480,33 @@ export class AutonomousPsRunner {
       guard,
     };
 
+    const flowContextLine = this.lastExchangeSnapshot
+      ? `📊 <b>SSI Khớp:</b> Long ${this.lastExchangeSnapshot.matchedLongPct ?? 'N/A'}% / Short ${this.lastExchangeSnapshot.matchedShortPct ?? 'N/A'}% | <b>VPS Kê:</b> ${this.lastExchangeSnapshot.restingLong ?? 'N/A'}L / ${this.lastExchangeSnapshot.restingShort ?? 'N/A'}S`
+      : '';
+
     const icon = params.side === 'LONG' ? '🟢 <b>MỞ VỊ THẾ LONG</b>' : '🔴 <b>MỞ VỊ THẾ SHORT</b>';
-    await this.telegram.sendDemo(
-      [
-        `${icon} [ENTRADE DEMO]`,
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `📌 <b>Hợp đồng:</b> <code>${this.activePos.symbol}</code> | <b>SL:</b> ${this.activePos.quantity} HĐ (${params.approvedOrder.orderType})`,
-        `🎯 <b>Giá vào:</b> <code>${ticksToPrice(this.activePos.entryTicks)}</code>`,
-        `🛡️ <b>Stop Loss:</b> <code>${ticksToPrice(this.activePos.initialSlTicks)}</code> (-${params.stopLossPoints.toFixed(1)}đ)`,
-        this.activePos.targetTicks !== null
-          ? `🎯 <b>Take Profit:</b> <code>${ticksToPrice(this.activePos.targetTicks)}</code> (+${params.takeProfitPoints?.toFixed(1) ?? ''}đ)`
-          : '',
-        `💡 <b>Tín hiệu (Pure Code):</b> ${params.reasonCodes.join(', ')}`,
-        `📡 <b>Trạng thái bắn API Entrade:</b> ${apiMsg}`,
-      ]
-        .filter(Boolean)
-        .join('\n'),
-    );
+    const openMsg = [
+      `${icon} [ENTRADE DEMO]`,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `📌 <b>Hợp đồng:</b> <code>${this.activePos.symbol}</code> | <b>SL:</b> ${this.activePos.quantity} HĐ (${params.approvedOrder.orderType})`,
+      `🎯 <b>Giá vào:</b> <code>${ticksToPrice(this.activePos.entryTicks)}</code>`,
+      `🛡️ <b>Stop Loss:</b> <code>${ticksToPrice(this.activePos.initialSlTicks)}</code> (-${params.stopLossPoints.toFixed(1)}đ)`,
+      this.activePos.targetTicks !== null
+        ? `🎯 <b>Take Profit:</b> <code>${ticksToPrice(this.activePos.targetTicks)}</code> (+${params.takeProfitPoints?.toFixed(1) ?? ''}đ)`
+        : '',
+      `💡 <b>Tín hiệu (Pure Code):</b> ${params.reasonCodes.join(', ')}`,
+      flowContextLine,
+      `📡 <b>Trạng thái bắn API Entrade:</b> ${apiMsg}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    await this.telegram.sendDemo(openMsg);
+    if (this.lastPsAnalysis) {
+      await this.telegram.sendPs(
+        `${openMsg}\n\n${formatPsFlowTelegramReport(this.lastPsAnalysis, 'CHI TIẾT SSI/VPS LÚC VÀO LỆNH')}`,
+      );
+    }
   }
 
   private async executeClose(exitTicks: number, reason: string): Promise<void> {

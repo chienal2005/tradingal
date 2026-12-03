@@ -9,6 +9,8 @@ import {
   computeWilderRsi,
   MarketStateStore,
   OrderBookTracker,
+  PsFlowDeltaTracker,
+  formatPsFlowTelegramReport,
 } from '../packages/features/index.js';
 import {
   buildFibonacciExtensionZones,
@@ -263,5 +265,69 @@ describe('A03-A07 / A16 / A32 Causal Swings, Fibo Zones, Confluence & Double Swe
     });
     assert.equal(lastEvents.length, 1);
     assert.equal(lastEvents[0].state, 'DOUBLE_SWEEP');
+  });
+
+  it('tracks SSI matched Long/Short and VPS resting Bid/Ask deltas + flow hypothesis', () => {
+    const tracker = new PsFlowDeltaTracker();
+    const t1 = Date.parse('2026-12-03T09:20:00+07:00');
+    const t2 = Date.parse('2026-12-03T09:25:00+07:00');
+
+    const snap1 = {
+      symbol: '41I1GC000',
+      timestampMs: t1,
+      lastPrice: 1756.0,
+      refPrice: 1760.0,
+      changePoints: -4.0,
+      changePct: -0.23,
+      openInterest: 32000,
+      vn30Value: 1755.0,
+      basisPoints: 1.0,
+      matchedLong: 10_000,
+      matchedShort: 11_000,
+      matchedTotal: 21_000,
+      matchedLongPct: 47.6,
+      matchedShortPct: 52.4,
+      restingLong: 4_000,
+      restingShort: 8_000,
+      restingLongPct: 33.3,
+      restingShortPct: 66.7,
+      bidLevels: [],
+      askLevels: [],
+      foreignBuy: 100,
+      foreignSell: 100,
+      sources: ['SSI_IBOARD', 'VPS_PS_SNAPSHOT'],
+    };
+
+    const a1 = tracker.update(snap1);
+    assert.equal(a1.deltaMatchedLong, null);
+
+    const a2 = tracker.update({
+      ...snap1,
+      timestampMs: t2,
+      lastPrice: 1756.2,
+      matchedLong: 10_300,
+      matchedShort: 11_200,
+      matchedTotal: 21_500,
+      matchedLongPct: 47.9,
+      matchedShortPct: 52.1,
+      restingLong: 4_500,
+      restingShort: 7_800,
+      restingLongPct: 36.6,
+      restingShortPct: 63.4,
+    });
+
+    assert.equal(a2.deltaMatchedLong, 300);
+    assert.equal(a2.deltaMatchedShort, 200);
+    assert.equal(a2.deltaMatchedNet, 100);
+    assert.equal(a2.deltaMatchedLongPct, 60);
+    assert.equal(a2.deltaRestingLong, 500);
+    assert.equal(a2.deltaRestingShort, -200);
+    assert.match(a2.ssiInsight, /CHƯA nên Short đuổi/);
+    assert.match(a2.vpsInsight, /kê bồi thêm/);
+
+    const text = formatPsFlowTelegramReport(a2);
+    assert.match(text, /KHỚP LỆNH CHỦ ĐỘNG TRONG NGÀY \(SSI\)/);
+    assert.match(text, /KHỐI LƯỢNG ĐANG KÊ CHỜ KHỚP \(VPS\)/);
+    assert.match(text, /Biến thiên 09:20 ➔ 09:25/);
   });
 });

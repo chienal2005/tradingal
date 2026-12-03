@@ -41,10 +41,12 @@ function splitMessage(msg: string, maxLen: number = 3900): string[] {
 export class TelegramNotifier {
   private readonly botToken: string;
   private demoChatId: string;
+  private psChatId: string;
 
   constructor(cfg: TelegramConfig = loadTelegramConfigFromEnv()) {
     this.botToken = cfg.botToken;
     this.demoChatId = cfg.demoChatId;
+    this.psChatId = cfg.psChatId || '-1004377440384';
   }
 
   isConfigured(): boolean {
@@ -55,13 +57,29 @@ export class TelegramNotifier {
     return this.demoChatId;
   }
 
+  getPsChatId(): string {
+    return this.psChatId;
+  }
+
   async sendDemo(htmlMessage: string): Promise<{ ok: boolean; error?: string }> {
-    if (!this.isConfigured()) {
-      return { ok: false, error: 'Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID_TRADING_DEMO' };
+    return this.sendToTarget(this.demoChatId, htmlMessage, 'DEMO');
+  }
+
+  async sendPs(htmlMessage: string): Promise<{ ok: boolean; error?: string }> {
+    return this.sendToTarget(this.psChatId, htmlMessage, 'PS');
+  }
+
+  private async sendToTarget(
+    chatId: string,
+    htmlMessage: string,
+    channel: 'DEMO' | 'PS',
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.botToken || !chatId) {
+      return { ok: false, error: `Missing TELEGRAM_BOT_TOKEN or chatId for ${channel}` };
     }
     const chunks = splitMessage(htmlMessage);
     for (const chunk of chunks) {
-      const res = await this.postMessage(this.demoChatId, chunk, true);
+      const res = await this.postMessage(chatId, chunk, true, channel);
       if (!res.ok) return res;
     }
     return { ok: true };
@@ -71,6 +89,7 @@ export class TelegramNotifier {
     chatId: string,
     text: string,
     useHtml: boolean,
+    channel: 'DEMO' | 'PS',
   ): Promise<{ ok: boolean; error?: string }> {
     const url = `https://api.telegram.org/bot${this.botToken}/sendMessage`;
     const body: Record<string, unknown> = {
@@ -97,12 +116,14 @@ export class TelegramNotifier {
       }
 
       if (json.parameters?.migrate_to_chat_id) {
-        this.demoChatId = String(json.parameters.migrate_to_chat_id);
-        return this.postMessage(this.demoChatId, text, useHtml);
+        const migrated = String(json.parameters.migrate_to_chat_id);
+        if (channel === 'DEMO') this.demoChatId = migrated;
+        else this.psChatId = migrated;
+        return this.postMessage(migrated, text, useHtml, channel);
       }
 
       if (useHtml && json.description?.toLowerCase().includes('parse')) {
-        return this.postMessage(chatId, text, false);
+        return this.postMessage(chatId, text, false, channel);
       }
 
       return { ok: false, error: json.description ?? `HTTP ${res.status}` };
